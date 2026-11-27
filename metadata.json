@@ -1,0 +1,6 @@
+{
+  "name": "VeloRide Mobility",
+  "description": "Multi-modal Bike-Taxi, Auto, and Cab ride-hailing engineering roadmap and live Google Maps WebSocket dispatch simulator with hybrid Stripe, wallet, and cash payments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
