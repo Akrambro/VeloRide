@@ -21,7 +21,7 @@ export function useRideSocket() {
   const [activeRide, setActiveRide] = useState<RideEntity | null>(null);
   const [queuedRideOffer, setQueuedRideOffer] = useState<RideEntity | null>(null);
   const [tripHistory, setTripHistory] = useState<RideEntity[]>([]);
-  const [riderWalletCents, setRiderWalletCents] = useState<number>(2850);
+  const [riderWalletCents, setRiderWalletCents] = useState<number>(0);
   const [savedCards, setSavedCards] = useState<SavedCard[]>([]);
   const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
   const [emergencyContacts, setEmergencyContacts] = useState<EmergencyContact[]>([]);
@@ -66,34 +66,34 @@ export function useRideSocket() {
       if (authTokenRef.current) {
         headers.set('Authorization', `Bearer ${authTokenRef.current}`);
       }
-      const res = await fetch(url, { ...options, headers });
-      const data = await res.json();
+      const requestOptions: RequestInit = {
+        ...options,
+        headers,
+        credentials: 'same-origin',
+      };
+      let res = await fetch(url, requestOptions);
+      if (res.status === 401 && !authTokenRef.current) {
+        const refresh = await fetch('/api/auth/refresh', {
+          method: 'POST',
+          credentials: 'same-origin',
+        });
+        if (refresh.ok) res = await fetch(url, requestOptions);
+      }
+      const body = await res.text();
+      let data: unknown = {};
+      if (body) {
+        try {
+          data = JSON.parse(body);
+        } catch {
+          throw new Error('Server returned an invalid response.');
+        }
+      }
       if (!res.ok) {
         throw new Error((data as { error?: string }).error || 'Request failed');
       }
       return data as T;
     },
     []
-  );
-
-  const bootstrapSession = useCallback(
-    async (role: 'rider' | 'driver' = 'rider') => {
-      try {
-        const res = await fetch('/api/auth/demo-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ role }),
-        });
-        if (!res.ok) return;
-        const data = (await res.json()) as { token: string; snapshot: AppSnapshot };
-        authTokenRef.current = data.token;
-        setAuthToken(data.token);
-        applySnapshot(data.snapshot);
-      } catch {
-        // Ignore network error during initial boot
-      }
-    },
-    [applySnapshot]
   );
 
   const connectWs = useCallback(
@@ -165,9 +165,10 @@ export function useRideSocket() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (isDisposed()) return;
         setIsConnected(false);
+        if (event.code === 1013) return;
         reconnectTimerRef.current = setTimeout(() => {
           connectWs(isDisposed);
         }, 2000);
@@ -183,14 +184,22 @@ export function useRideSocket() {
   useEffect(() => {
     let disposed = false;
     const isDisposed = () => disposed;
-    bootstrapSession('rider');
     connectWs(isDisposed);
+    fetch('/api/auth/session', { credentials: 'same-origin' })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as { snapshot: AppSnapshot };
+        if (!disposed) applySnapshot(data.snapshot);
+      })
+      .catch((error: unknown) => {
+        console.error('Unable to restore the authenticated session:', error);
+      });
     return () => {
       disposed = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
     };
-  }, [bootstrapSession, connectWs]);
+  }, [applySnapshot, connectWs]);
 
   const setAuthenticatedSession = useCallback(
     (token: string | null, snapshot?: AppSnapshot) => {
@@ -220,7 +229,6 @@ export function useRideSocket() {
     isConnected,
     apiFetch,
     applySnapshot,
-    bootstrapSession,
     setAuthenticatedSession,
   };
 }

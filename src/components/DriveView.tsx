@@ -22,7 +22,6 @@ import type {
 import { DispatchMap } from './DispatchMap';
 
 interface DriveViewProps {
-  mapsApiKey: string;
   user: UserProfile | null;
   drivers: DriverEntity[];
   activeRide: RideEntity | null;
@@ -36,7 +35,6 @@ interface DriveViewProps {
 const formatMoney = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 
 export function DriveView({
-  mapsApiKey,
   user,
   drivers,
   activeRide,
@@ -294,7 +292,6 @@ export function DriveView({
         )}
 
         <DispatchMap
-          mapsApiKey={mapsApiKey}
           drivers={drivers}
           pickup={activeRide ? activeRide.pickup : PRESET_LOCATIONS[0]}
           stops={activeRide ? activeRide.stops : []}

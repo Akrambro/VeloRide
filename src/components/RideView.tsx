@@ -56,7 +56,7 @@ import { DriverSafetyProfile } from './DriverSafetyProfile';
 import { PlaceSearchInput } from './PlaceSearchInput';
 
 interface RideViewProps {
-  mapsApiKey: string;
+  paymentMode: 'demo' | 'disabled';
   drivers: DriverEntity[];
   activeRide: RideEntity | null;
   riderWalletCents: number;
@@ -69,7 +69,6 @@ interface RideViewProps {
   initialRoute?: { pickup: PlacePoint; dropoff: PlacePoint } | null;
   apiFetch: <T = unknown>(url: string, options?: RequestInit) => Promise<T>;
   applySnapshot: (snap: Partial<AppSnapshot>) => void;
-  onQuotaExceeded: () => void;
   onOpenWallet: () => void;
   onOpenTrips: () => void;
 }
@@ -85,7 +84,7 @@ const BOOKING_MODES: Array<{ id: BookingMode; label: string }> = [
 ];
 
 export function RideView({
-  mapsApiKey,
+  paymentMode,
   drivers,
   activeRide,
   riderWalletCents,
@@ -98,7 +97,6 @@ export function RideView({
   initialRoute,
   apiFetch,
   applySnapshot,
-  onQuotaExceeded,
   onOpenWallet,
   onOpenTrips,
 }: RideViewProps) {
@@ -169,8 +167,6 @@ export function RideView({
     }
   }, [initialRoute]);
 
-  const onQuotaExceededRef = useRef(onQuotaExceeded);
-  onQuotaExceededRef.current = onQuotaExceeded;
   const lastFetchedQuoteKeyRef = useRef<string>('');
 
   const passRemainingTotal = commutePasses.reduce((sum, p) => sum + p.remainingRides, 0);
@@ -232,7 +228,6 @@ export function RideView({
       });
       const data = (await res.json()) as RouteQuoteResponse;
       if (res.ok) {
-        if (data.quotaExceeded) onQuotaExceededRef.current();
         setQuote(data);
       }
     } catch {
@@ -528,13 +523,15 @@ export function RideView({
 
   const handleTriggerSos = async () => {
     if (!activeRide) return;
-    const data = await apiFetch<{ contactsNotified: number; snapshot: AppSnapshot }>(
+    const data = await apiFetch<{ notificationsSent: boolean; snapshot: AppSnapshot }>(
       `/api/rides/${activeRide.id}/sos`,
       { method: 'POST' }
     );
     applySnapshot(data.snapshot);
     setSosToast(
-      `Safety Alert active · Live GPS & Captain details sent to ${data.contactsNotified} emergency contact(s).`
+      data.notificationsSent
+        ? 'Emergency contacts have been notified.'
+        : 'Demo alert recorded only. No emergency contacts or services were notified.'
     );
   };
 
@@ -579,7 +576,6 @@ export function RideView({
       {/* Left 7 Cols: Live Interactive Map */}
       <div className="min-w-0 lg:sticky lg:top-6 lg:col-span-7">
         <DispatchMap
-          mapsApiKey={mapsApiKey}
           drivers={drivers}
           pickup={activeRide ? activeRide.pickup : pickup}
           stops={activeRide ? activeRide.stops : stops}
@@ -1228,9 +1224,20 @@ export function RideView({
             )}
 
             {/* Payment Selector */}
+            {paymentMode === 'disabled' && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                Booking and payment methods are disabled until production services are configured.
+              </div>
+            )}
+            {paymentMode === 'demo' && (
+              <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+                Demo mode: bookings and payment activity are simulated and no real payment is collected.
+              </div>
+            )}
             <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
+                disabled={paymentMode === 'disabled'}
                 onClick={() => setPaymentMethod('stripe_card')}
                 className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap ${
                   paymentMethod === 'stripe_card'
@@ -1243,6 +1250,7 @@ export function RideView({
               </button>
               <button
                 type="button"
+                disabled={paymentMode === 'disabled'}
                 onClick={() => setPaymentMethod('wallet')}
                 className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap ${
                   paymentMethod === 'wallet'
@@ -1255,6 +1263,7 @@ export function RideView({
               </button>
               <button
                 type="button"
+                disabled={paymentMode === 'disabled'}
                 onClick={() => setPaymentMethod('cash')}
                 className={`flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors whitespace-nowrap ${
                   paymentMethod === 'cash'
@@ -1282,7 +1291,7 @@ export function RideView({
 
             <button
               type="button"
-              disabled={bookingBusy || !selectedTier}
+              disabled={paymentMode === 'disabled' || bookingBusy || !selectedTier}
               onClick={handleBookRide}
               className="flex min-h-[46px] w-full items-center justify-center rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
             >

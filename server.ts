@@ -13,6 +13,34 @@ import {
   type PersistedDatabase,
   type StoredAccount,
 } from './server/store.ts';
+import { pickDispatchCandidate } from './server/dispatch.ts';
+import {
+  isPilotEmailInvited,
+  isValidEmailAddress,
+  parsePilotInvitedEmails,
+} from './server/pilot-access.ts';
+import { isProductionApiRouteEnabled } from './server/production-route-policy.ts';
+import {
+  getSupabaseAccount,
+  getDriverApplication,
+  getOperationsDriverDocumentUrl,
+  isSupabaseConfigured,
+  listOperationsDriverApplications,
+  listEnabledCities,
+  deleteDriverDocuments,
+  refreshSupabaseSession,
+  reviewDriverApplication,
+  signInWithSupabase,
+  signOutFromSupabase,
+  signUpWithSupabase,
+  submitDriverApplication,
+  uploadDriverDocument,
+  SupabaseRequestError,
+  type DriverApplicationInput,
+  type DriverDocumentKind,
+  type SupabaseSession,
+  verifyDriverDocuments,
+} from './server/supabase.ts';
 import {
   DEMAND_ZONES,
   PASS_PLANS,
@@ -41,15 +69,15 @@ import type {
 } from './src/types/mobility.ts';
 
 const PORT = 3000;
+const isProduction = process.env.NODE_ENV === 'production';
+const demoAuthEnabled = !isProduction && process.env.ENABLE_DEMO_AUTH === 'true';
+const pilotInvitedEmails = parsePilotInvitedEmails(process.env.PILOT_INVITED_EMAILS);
 
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim() || '';
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
 const stripeClient = stripeSecretKey ? new Stripe(stripeSecretKey) : null;
 
-const getMapsApiKey = (): string =>
-  process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ||
-  process.env.GOOGLE_MAPS_API_KEY?.trim() ||
-  '';
+const getMapsApiKey = (): string => process.env.GOOGLE_MAPS_API_KEY?.trim() || '';
 
 const TIER_CONFIG: Record<
   VehicleType,
@@ -208,7 +236,7 @@ function buildFallbackMultiStopPath(waypoints: LatLngLiteral[]): LatLngLiteral[]
 }
 
 function interpolateAlongPath(path: LatLngLiteral[], progress: number): { point: LatLngLiteral; heading: number } {
-  if (path.length === 0) return { point: { lat: 12.955, lng: 77.625 }, heading: 0 };
+  if (path.length === 0) return { point: { lat: 28.6139, lng: 77.209 }, heading: 0 };
   if (path.length === 1) return { point: path[0], heading: 0 };
   const clamped = Math.max(0, Math.min(1, progress));
   const scaled = clamped * (path.length - 1);
@@ -384,6 +412,27 @@ function getSnapshot(user: StoredAccount | null = null): AppSnapshot {
   };
 }
 
+function getAuthenticatedSnapshot(user: StoredAccount): AppSnapshot {
+  if (!isProduction) return getSnapshot(user);
+  return {
+    user: toPublicUser(user),
+    drivers: [],
+    activeRide: null,
+    queuedRideOffer: null,
+    tripHistory: [],
+    riderWalletCents: 0,
+    savedCards: [],
+    savedPlaces: [],
+    emergencyContacts: [],
+    commutePasses: [],
+    favoriteDriverIds: [],
+    demandZones: [],
+    ledger: [],
+    surgeMultiplier: 1,
+    serverTime: Date.now(),
+  };
+}
+
 // --- WebSocket Hub ---
 const clients = new Set<WebSocket>();
 
@@ -462,6 +511,7 @@ function findNearestDriver(
       (d) =>
         types.includes(d.vehicleType) &&
         d.status === 'available' &&
+        d.verificationStatus === 'approved' &&
         !excludeIds.includes(d.id)
     )
     .map((d) => {
@@ -475,11 +525,13 @@ function findNearestDriver(
       const score = dist - (isFav ? 800 : 0) + (matchesHomeFilter ? 0 : 12000);
       return { driver: d, dist, score };
     })
-    .sort((a, b) => a.score - b.score);
+    .map((candidate) => ({
+      driver: candidate.driver,
+      distanceMeters: candidate.dist,
+      score: candidate.score,
+    }));
 
-  if (candidates.length === 0) return null;
-  const withinRadius = candidates.find((c) => c.dist <= maxRadius);
-  return (withinRadius ?? candidates[0]).driver;
+  return pickDispatchCandidate(candidates, maxRadius);
 }
 
 // --- Google Maps Routes API v2 Proxy (with Turn-by-Turn Steps & Multi-Stop) ---
@@ -802,6 +854,7 @@ async function releasePaymentHold(ride: RideEntity, reason: string): Promise<voi
   if (ride.paymentMethod === 'stripe_card' && ride.paymentStatus === 'authorized') {
     if (
       stripeClient &&
+      !demoAuthEnabled &&
       ride.stripePaymentIntentId?.startsWith('pi_') &&
       !ride.stripePaymentIntentId.startsWith('pi_veloride_')
     ) {
@@ -1073,7 +1126,103 @@ function resolveAccountFromReq(req: Request): { account: StoredAccount | null; t
   return { account, token };
 }
 
+function getRequestToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (auth?.startsWith('Bearer ')) return auth.slice(7).trim() || null;
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const [name, ...valueParts] = part.trim().split('=');
+    if (name === 'vr_access') {
+      try {
+        return decodeURIComponent(valueParts.join('=')) || null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function getRefreshToken(req: Request): string | null {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const [name, ...valueParts] = part.trim().split('=');
+    if (name === 'vr_refresh') {
+      try {
+        return decodeURIComponent(valueParts.join('=')) || null;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function setSupabaseSessionCookies(res: Response, session: SupabaseSession): void {
+  const secure = isProduction ? '; Secure' : '';
+  res.append(
+    'Set-Cookie',
+    `vr_access=${encodeURIComponent(session.access_token)}; Path=/api; Max-Age=${session.expires_in}; HttpOnly; SameSite=Strict${secure}`
+  );
+  res.append(
+    'Set-Cookie',
+    `vr_refresh=${encodeURIComponent(session.refresh_token)}; Path=/api/auth; Max-Age=2592000; HttpOnly; SameSite=Strict${secure}`
+  );
+}
+
+function clearSupabaseSessionCookies(res: Response): void {
+  const secure = isProduction ? '; Secure' : '';
+  res.append('Set-Cookie', `vr_access=; Path=/api; Max-Age=0; HttpOnly; SameSite=Strict${secure}`);
+  res.append(
+    'Set-Cookie',
+    `vr_refresh=; Path=/api/auth; Max-Age=0; HttpOnly; SameSite=Strict${secure}`
+  );
+}
+
+function sendSupabaseError(error: unknown, res: Response, operation: string): void {
+  if (error instanceof SupabaseRequestError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  console.error(`Supabase ${operation} failed:`, error);
+  res.status(502).json({ error: `Unable to complete ${operation}. Please try again.` });
+}
+
+function requireOps(req: AuthedRequest, res: Response): boolean {
+  if (req.account?.role !== 'ops') {
+    res.status(403).json({ error: 'Operations access is required.' });
+    return false;
+  }
+  if (!req.sessionToken) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return false;
+  }
+  return true;
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (isProduction) {
+    const token = getRequestToken(req);
+    if (!isSupabaseConfigured()) {
+      res.status(503).json({ error: 'Supabase is not configured for production authentication.' });
+      return;
+    }
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    getSupabaseAccount(token)
+      .then((account) => {
+        req.account = account;
+        req.sessionToken = token;
+        next();
+      })
+      .catch((error: unknown) => sendSupabaseError(error, res, 'authentication'));
+    return;
+  }
+
   const { account, token } = resolveAccountFromReq(req);
   if (!account || !token) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
@@ -1084,19 +1233,90 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   next();
 }
 
+function ownsRide(account: StoredAccount, ride: RideEntity): boolean {
+  return (
+    ride.riderId === account.id ||
+    (account.activeDriverId !== null &&
+      (ride.driverId === account.activeDriverId || ride.offerDriverId === account.activeDriverId))
+  );
+}
+
+function isApprovedDriver(account: StoredAccount, driverId: string | null): boolean {
+  if (account.role !== 'driver' || !driverId || account.activeDriverId !== driverId) return false;
+  const driver = db.drivers.find((candidate) => candidate.id === driverId);
+  return driver?.verificationStatus === 'approved';
+}
+
+function rejectUnavailableFeature(res: Response, feature: string): boolean {
+  if (!isProduction && demoAuthEnabled) return false;
+  res.status(503).json({
+    error: `${feature} is disabled. Enable the local demo mode for simulations; production services are not configured.`,
+  });
+  return true;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+  app.use((req, res, next) => {
+    if (
+      isProduction &&
+      req.path.startsWith('/api/') &&
+      !isProductionApiRouteEnabled(req.method, req.path)
+    ) {
+      res.status(503).json({
+        error: 'This feature is unavailable until its production-backed implementation is enabled.',
+        code: 'FEATURE_UNAVAILABLE',
+      });
+      return;
+    }
+    next();
+  });
 
   app.get('/api/config', (_req, res) => {
     res.json({
-      mapsApiKey: getMapsApiKey(),
-      stripeConfigured: Boolean(stripeClient),
+      paymentMode: demoAuthEnabled ? 'demo' : 'disabled',
+      demoAuthEnabled,
+      supabaseConfigured: isSupabaseConfigured(),
+      driverApplicationsEnabled: isProduction && isSupabaseConfigured(),
+      registrationEnabled:
+        !isProduction || (isSupabaseConfigured() && pilotInvitedEmails.size > 0),
+      productionReady: false,
+    });
+  });
+
+  app.get('/api/health/live', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
+
+  app.get('/api/health/ready', (_req, res) => {
+    if (!isProduction && demoAuthEnabled) {
+      res.json({ status: 'ready', mode: 'local-demo' });
+      return;
+    }
+    const blockers = [
+      'Ride, wallet, driver availability, location, and offer state are not durably integrated.',
+      'Pilot service-area boundaries and INR fare rules are not configured.',
+      'Production-scoped realtime, routing, and location privacy controls are not ready.',
+      'Safety support, monitoring, backups, and recovery procedures have not been verified.',
+      'The pilot collection and settlement process is not defined; live payments remain disabled.',
+    ];
+    if (!isSupabaseConfigured()) {
+      blockers.unshift('Supabase server configuration is incomplete.');
+    }
+    res.status(503).json({
+      status: 'not_ready',
+      reason: 'Production launch gates remain incomplete.',
+      blockers,
     });
   });
 
   // --- Auth Routes ---
   app.post('/api/auth/demo-session', (req, res) => {
+    if (!demoAuthEnabled) {
+      res.status(404).json({ error: 'Demo sessions are disabled.' });
+      return;
+    }
     const { role } = (req.body || {}) as { role?: 'rider' | 'driver' };
     const targetAccount =
       role === 'driver'
@@ -1107,9 +1327,29 @@ async function startServer() {
     res.json({ token, snapshot: getSnapshot(targetAccount) });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const { email, password } = (req.body || {}) as { email?: string; password?: string };
     const cleanEmail = String(email ?? '').trim().toLowerCase();
+    if (isProduction) {
+      if (!isSupabaseConfigured()) {
+        res.status(503).json({ error: 'Supabase authentication is not configured.' });
+        return;
+      }
+      if (!cleanEmail || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+      try {
+        const session = await signInWithSupabase(cleanEmail, password);
+        const account = await getSupabaseAccount(session.access_token);
+        setSupabaseSessionCookies(res, session);
+        res.json({ snapshot: getAuthenticatedSnapshot(account) });
+      } catch (error) {
+        sendSupabaseError(error, res, 'sign-in');
+      }
+      return;
+    }
+
     const account = db.accounts.find((a) => a.email.toLowerCase() === cleanEmail);
     if (!account || !verifyPassword(String(password ?? ''), account.passwordSalt, account.passwordHash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
@@ -1117,10 +1357,10 @@ async function startServer() {
     }
     const token = crypto.randomBytes(24).toString('hex');
     sessions.set(token, account.id);
-    res.json({ token, snapshot: getSnapshot(account) });
+    res.json({ token, snapshot: getAuthenticatedSnapshot(account) });
   });
 
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     const { name, email, phone, password, role } = (req.body || {}) as {
       name?: string;
       email?: string;
@@ -1131,10 +1371,46 @@ async function startServer() {
     const cleanEmail = String(email ?? '').trim().toLowerCase();
     const cleanName = String(name ?? '').trim();
     const cleanPhone = String(phone ?? '').trim();
-    if (!cleanName || !cleanEmail || !password || password.length < 6) {
-      res.status(400).json({ error: 'Name, valid email, and password (min 6 chars) are required.' });
+    if (
+      !cleanName ||
+      !isValidEmailAddress(cleanEmail) ||
+      !password ||
+      password.length < (isProduction ? 8 : 6)
+    ) {
+      res.status(400).json({
+        error: `Name, valid email, and password (min ${isProduction ? 8 : 6} chars) are required.`,
+      });
       return;
     }
+    if (isProduction) {
+      if (!isPilotEmailInvited(cleanEmail, pilotInvitedEmails)) {
+        res.status(403).json({
+          error: 'This pilot is invite-only. Contact VeloRide operations to request access.',
+        });
+        return;
+      }
+      if (!isSupabaseConfigured()) {
+        res.status(503).json({ error: 'Supabase authentication is not configured.' });
+        return;
+      }
+      try {
+        const result = await signUpWithSupabase(cleanEmail, password, cleanName, cleanPhone);
+        if (!result.session) {
+          res.status(202).json({
+            confirmationRequired: true,
+            message: 'Check your email to confirm your account, then sign in.',
+          });
+          return;
+        }
+        const account = await getSupabaseAccount(result.session.access_token);
+        setSupabaseSessionCookies(res, result.session);
+        res.status(201).json({ snapshot: getAuthenticatedSnapshot(account) });
+      } catch (error) {
+        sendSupabaseError(error, res, 'registration');
+      }
+      return;
+    }
+
     if (db.accounts.some((a) => a.email.toLowerCase() === cleanEmail)) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
@@ -1148,21 +1424,22 @@ async function startServer() {
         id: driverId,
         name: cleanName,
         phone: cleanPhone || '+91 98450 00000',
+        verificationStatus: 'pending_review',
         vehicleType: 'cab',
-        vehicleModel: 'Maruti Swift Dzire',
-        plateNumber: `KA-01-VR-${Math.floor(1000 + Math.random() * 8999)}`,
+        vehicleModel: 'Pending verification',
+        plateNumber: '',
         rating: 5.0,
-        lat: 12.952 + (Math.random() - 0.5) * 0.015,
-        lng: 77.625 + (Math.random() - 0.5) * 0.015,
+        lat: 0,
+        lng: 0,
         heading: 0,
-        status: 'available',
+        status: 'offline',
         earningsCents: 0,
         commissionOwedCents: 0,
         tripsCompleted: 0,
         acceptanceRate: 100,
       });
       cruisingBase[driverId] = {
-        center: { lat: 12.952, lng: 77.625 },
+        center: { lat: 28.57, lng: 77.22 },
         phase: 0,
         radius: 0.002,
       };
@@ -1187,18 +1464,307 @@ async function startServer() {
     res.status(201).json({ token, snapshot: getSnapshot(newAcc) });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
+    if (isProduction && req.sessionToken) {
+      try {
+        await signOutFromSupabase(req.sessionToken);
+      } catch (error) {
+        sendSupabaseError(error, res, 'sign-out');
+        return;
+      }
+      clearSupabaseSessionCookies(res);
+      res.json({ ok: true });
+      return;
+    }
     if (req.sessionToken) sessions.delete(req.sessionToken);
     res.json({ ok: true });
   });
 
-  app.get('/api/state', (req, res) => {
-    const { account } = resolveAccountFromReq(req);
-    res.json(getSnapshot(account));
+  app.get('/api/auth/session', requireAuth, (req: AuthedRequest, res) => {
+    res.json({ snapshot: getAuthenticatedSnapshot(req.account!) });
+  });
+
+  app.post('/api/auth/refresh', async (req, res) => {
+    if (!isProduction || !isSupabaseConfigured()) {
+      res.status(404).json({ error: 'Session refresh is not available.' });
+      return;
+    }
+    const refreshToken = getRefreshToken(req);
+    if (!refreshToken) {
+      clearSupabaseSessionCookies(res);
+      res.status(401).json({ error: 'Sign in again to continue.' });
+      return;
+    }
+    try {
+      const session = await refreshSupabaseSession(refreshToken);
+      const account = await getSupabaseAccount(session.access_token);
+      setSupabaseSessionCookies(res, session);
+      res.json({ snapshot: getAuthenticatedSnapshot(account) });
+    } catch (error) {
+      clearSupabaseSessionCookies(res);
+      sendSupabaseError(error, res, 'session refresh');
+    }
+  });
+
+  app.get('/api/state', requireAuth, (req: AuthedRequest, res) => {
+    res.json(getSnapshot(req.account!));
+  });
+
+  app.get('/api/driver/cities', async (_req, res) => {
+    if (!isSupabaseConfigured()) {
+      res.status(503).json({ error: 'Driver applications are not configured.' });
+      return;
+    }
+    try {
+      res.json({ cities: await listEnabledCities() });
+    } catch (error) {
+      sendSupabaseError(error, res, 'city lookup');
+    }
+  });
+
+  app.get('/api/driver/application', requireAuth, async (req: AuthedRequest, res) => {
+    if (!isProduction || !isSupabaseConfigured() || !req.sessionToken) {
+      res.status(503).json({ error: 'Driver applications are available after production authentication is configured.' });
+      return;
+    }
+    try {
+      const application = await getDriverApplication(req.sessionToken, req.account!.id);
+      res.json({ application });
+    } catch (error) {
+      sendSupabaseError(error, res, 'driver application lookup');
+    }
+  });
+
+  app.put(
+    '/api/driver/application-documents/:kind',
+    requireAuth,
+    express.raw({ type: '*/*', limit: '20mb' }),
+    async (req: AuthedRequest, res) => {
+      if (!isProduction || !isSupabaseConfigured()) {
+        res.status(503).json({ error: 'Driver document storage is not configured for production.' });
+        return;
+      }
+      const kind = req.params.kind;
+      if (kind !== 'license' && kind !== 'vehicle' && kind !== 'permit') {
+        res.status(400).json({ error: 'Document type must be license, vehicle, or permit.' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || !req.sessionToken) {
+        res.status(400).json({ error: 'A document file is required.' });
+        return;
+      }
+      const contentType = req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+      try {
+        const path = await uploadDriverDocument(
+          req.account!.id,
+          kind,
+          contentType,
+          req.body
+        );
+        res.status(201).json({ path });
+      } catch (error) {
+        sendSupabaseError(error, res, 'driver document upload');
+      }
+    }
+  );
+
+  app.delete('/api/driver/application-documents', requireAuth, async (req: AuthedRequest, res) => {
+    if (!isProduction || !isSupabaseConfigured()) {
+      res.status(503).json({ error: 'Driver document storage is not configured for production.' });
+      return;
+    }
+    const paths = (req.body as { paths?: unknown } | undefined)?.paths;
+    const isOwnedDocumentPath = (documentPath: unknown): documentPath is string =>
+      typeof documentPath === 'string' &&
+      documentPath.startsWith(`${req.account!.id}/`) &&
+      !documentPath.includes('..') &&
+      !documentPath.includes('\\');
+    if (
+      !Array.isArray(paths) ||
+      paths.length > 3 ||
+      !paths.every(isOwnedDocumentPath)
+    ) {
+      res.status(400).json({ error: 'Only your uploaded verification documents can be removed.' });
+      return;
+    }
+    try {
+      await deleteDriverDocuments(paths);
+      res.json({ ok: true });
+    } catch (error) {
+      sendSupabaseError(error, res, 'driver document cleanup');
+    }
+  });
+
+  app.post('/api/driver/application', requireAuth, async (req: AuthedRequest, res) => {
+    if (!isProduction || !isSupabaseConfigured() || !req.sessionToken) {
+      res.status(503).json({ error: 'Driver applications are available after production authentication is configured.' });
+      return;
+    }
+    if (req.account!.role !== 'rider') {
+      res.status(409).json({ error: 'This account already has driver access.' });
+      return;
+    }
+    const {
+      cityId,
+      vehicleType,
+      vehicleModel,
+      registrationNumber,
+      licenseDocumentPath,
+      vehicleDocumentPath,
+      permitDocumentPath,
+    } = (req.body || {}) as Partial<DriverApplicationInput>;
+    const cleanModel = typeof vehicleModel === 'string' ? vehicleModel.trim() : '';
+    const cleanRegistration =
+      typeof registrationNumber === 'string' ? registrationNumber.trim().toUpperCase() : '';
+    const ownsDocument = (path: unknown, kind: DriverDocumentKind): path is string =>
+      typeof path === 'string' &&
+      path.startsWith(`${req.account!.id}/${kind}-`) &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(pdf|jpg|png)$/i.test(
+        path.slice(`${req.account!.id}/${kind}-`.length)
+      );
+    if (
+      typeof cityId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(cityId) ||
+      (vehicleType !== 'bike' && vehicleType !== 'auto' && vehicleType !== 'cab') ||
+      cleanModel.length < 1 ||
+      cleanModel.length > 120 ||
+      cleanRegistration.length < 3 ||
+      cleanRegistration.length > 32 ||
+      !ownsDocument(licenseDocumentPath, 'license') ||
+      !ownsDocument(vehicleDocumentPath, 'vehicle') ||
+      (permitDocumentPath !== null &&
+        permitDocumentPath !== undefined &&
+        !ownsDocument(permitDocumentPath, 'permit'))
+    ) {
+      res.status(400).json({ error: 'Provide valid city, vehicle details, and required documents.' });
+      return;
+    }
+
+    try {
+      await verifyDriverDocuments(req.account!.id, [
+        licenseDocumentPath,
+        vehicleDocumentPath,
+        ...(permitDocumentPath ? [permitDocumentPath] : []),
+      ]);
+      const application = await submitDriverApplication(
+        req.sessionToken,
+        req.account!.id,
+        {
+          cityId,
+          vehicleType,
+          vehicleModel: cleanModel,
+          registrationNumber: cleanRegistration,
+          licenseDocumentPath,
+          vehicleDocumentPath,
+          permitDocumentPath: permitDocumentPath ?? null,
+        }
+      );
+      res.status(201).json({ application });
+    } catch (error) {
+      sendSupabaseError(error, res, 'driver application submission');
+    }
+  });
+
+  app.get('/api/ops/driver-applications', requireAuth, async (req: AuthedRequest, res) => {
+    if (!requireOps(req, res)) return;
+    if (!isProduction || !isSupabaseConfigured()) {
+      res.status(503).json({ error: 'Operations review is available only with production Supabase.' });
+      return;
+    }
+    try {
+      const applications = await listOperationsDriverApplications(req.sessionToken!);
+      res.json({ applications });
+    } catch (error) {
+      sendSupabaseError(error, res, 'operations application lookup');
+    }
+  });
+
+  app.get(
+    '/api/ops/driver-applications/:applicationId/documents/:kind',
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      if (!requireOps(req, res)) return;
+      if (!isProduction || !isSupabaseConfigured()) {
+        res.status(503).json({ error: 'Operations review is available only with production Supabase.' });
+        return;
+      }
+      const { applicationId, kind } = req.params;
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          applicationId
+        ) ||
+        (kind !== 'license' && kind !== 'vehicle' && kind !== 'permit')
+      ) {
+        res.status(400).json({ error: 'A valid application and document type are required.' });
+        return;
+      }
+      try {
+        const url = await getOperationsDriverDocumentUrl(
+          req.sessionToken!,
+          applicationId,
+          kind
+        );
+        res.json({ url });
+      } catch (error) {
+        sendSupabaseError(error, res, 'operations document access');
+      }
+    }
+  );
+
+  app.post(
+    '/api/ops/driver-applications/:applicationId/review',
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      if (!requireOps(req, res)) return;
+      if (!isProduction || !isSupabaseConfigured()) {
+        res.status(503).json({ error: 'Operations review is available only with production Supabase.' });
+        return;
+      }
+      const { applicationId } = req.params;
+      const body = req.body as { decision?: unknown; reviewNote?: unknown } | undefined;
+      const decision = body?.decision;
+      const reviewNote = typeof body?.reviewNote === 'string' ? body.reviewNote.trim() : '';
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+          applicationId
+        ) ||
+        (decision !== 'approved' && decision !== 'rejected') ||
+        reviewNote.length > 1000 ||
+        (decision === 'rejected' && !reviewNote)
+      ) {
+        res.status(400).json({ error: 'Provide a valid decision and review note.' });
+        return;
+      }
+      try {
+        const application = await reviewDriverApplication(
+          req.sessionToken!,
+          applicationId,
+          decision,
+          reviewNote
+        );
+        res.json({ application });
+      } catch (error) {
+        sendSupabaseError(error, res, 'driver application review');
+      }
+    }
+  );
+
+  app.use('/api', (req, res, next) => {
+    if (!isProduction) {
+      next();
+      return;
+    }
+    res.status(503).json({
+      error: 'Ride, driver, and wallet APIs are not enabled until their Supabase persistence and authorization are complete.',
+    });
   });
 
   // --- Routing & Fare Quotes ---
   app.post('/api/routes/quote', async (req, res) => {
+    if (isProduction) {
+      res.status(503).json({ error: 'Production quotes are disabled until city fare rules are configured.' });
+      return;
+    }
     const {
       origin,
       destination,
@@ -1298,6 +1864,7 @@ async function startServer() {
 
   // --- Ride Booking, Scheduling & Lifecycle ---
   app.post('/api/rides/request', requireAuth, async (req: AuthedRequest, res) => {
+    if (rejectUnavailableFeature(res, 'Ride booking')) return;
     const {
       pickup,
       stops,
@@ -1345,18 +1912,24 @@ async function startServer() {
       idempotencyKey?: string;
     };
 
-    if (!pickup || !dropoff || !vehicleType || !paymentMethod || !idempotencyKey) {
+    const requestKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!pickup || !dropoff || !vehicleType || !paymentMethod || !requestKey || requestKey.length > 128) {
       res.status(400).json({ error: 'Missing required booking fields.' });
       return;
     }
+    const scopedIdempotencyKey = `${req.account!.id}:${requestKey}`;
 
     if (!TIER_CONFIG[vehicleType]) {
       res.status(400).json({ error: 'Invalid ride tier.' });
       return;
     }
 
-    const existing = idempotencyStore.get(idempotencyKey);
+    const existing = idempotencyStore.get(scopedIdempotencyKey);
     if (existing) {
+      if (existing.riderId !== req.account!.id) {
+        res.status(409).json({ error: 'Idempotency key conflict.' });
+        return;
+      }
       res.json({ ride: existing, snapshot: getSnapshot(req.account!) });
       return;
     }
@@ -1427,7 +2000,7 @@ async function startServer() {
           res.status(400).json({ error: 'Please add a card in Wallet before paying by card.' });
           return;
         }
-        if (stripeClient) {
+        if (stripeClient && !demoAuthEnabled) {
           try {
             const pi = await stripeClient.paymentIntents.create(
               {
@@ -1437,7 +2010,7 @@ async function startServer() {
                 automatic_payment_methods: { enabled: true },
                 metadata: { rideId, vehicleType, riderId: req.account!.id },
               },
-              { idempotencyKey: `${idempotencyKey}-pi` }
+              { idempotencyKey: `${scopedIdempotencyKey}-pi` }
             );
             stripePaymentIntentId = pi.id;
           } catch {
@@ -1454,7 +2027,7 @@ async function startServer() {
           amountCents: totalCents,
           currency: 'usd',
           description: `Pre-authorization hold on ${chosenCard.brand} •••• ${chosenCard.last4}`,
-          idempotencyKey: `${idempotencyKey}-hold`,
+          idempotencyKey: `${scopedIdempotencyKey}-hold`,
           stripeObjectId: stripePaymentIntentId,
           status: 'pending',
         });
@@ -1473,7 +2046,7 @@ async function startServer() {
           amountCents: totalCents,
           currency: 'usd',
           description: `VeloWallet reserved for ${TIER_CONFIG[vehicleType].label}`,
-          idempotencyKey: `${idempotencyKey}-wallet-res`,
+          idempotencyKey: `${scopedIdempotencyKey}-wallet-res`,
           status: 'pending',
         });
       }
@@ -1528,7 +2101,7 @@ async function startServer() {
             }
           : null,
       routeAnomaly: null,
-      shareToken: crypto.randomBytes(6).toString('hex'),
+      shareToken: crypto.randomBytes(24).toString('hex'),
       shareRevoked: false,
       reMatchGuaranteeCredited: false,
       pickup,
@@ -1575,7 +2148,7 @@ async function startServer() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       completedAt: null,
-      idempotencyKey,
+      idempotencyKey: scopedIdempotencyKey,
       statusMessage: isScheduled
         ? `Scheduled for ${new Date(scheduledFor!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
         : mode === 'fastest'
@@ -1585,7 +2158,7 @@ async function startServer() {
         : `Searching for nearby ${TIER_CONFIG[vehicleType].label} captains...`,
     };
 
-    idempotencyStore.set(idempotencyKey, ride);
+    idempotencyStore.set(scopedIdempotencyKey, ride);
 
     if (isScheduled) {
       db.tripHistory.unshift(ride);
@@ -1601,7 +2174,10 @@ async function startServer() {
 
   app.post('/api/rides/:id/dispatch-scheduled', requireAuth, (req: AuthedRequest, res) => {
     const { id } = req.params;
-    const idx = db.tripHistory.findIndex((r) => r.id === id && r.state === 'scheduled');
+    if (rejectUnavailableFeature(res, 'Scheduled rides')) return;
+    const idx = db.tripHistory.findIndex(
+      (r) => r.id === id && r.state === 'scheduled' && r.riderId === req.account!.id
+    );
     if (idx === -1) {
       res.status(404).json({ error: 'Scheduled ride not found.' });
       return;
@@ -1642,6 +2218,10 @@ async function startServer() {
       res.status(404).json({ error: 'Ride not found.' });
       return;
     }
+    if (db.activeRide.riderId !== req.account!.id) {
+      res.status(403).json({ error: 'Only the rider who booked this ride can retry matching.' });
+      return;
+    }
     db.activeRide.offeredDriverIds = [];
     db.activeRide.state = 'searching';
     offerRideToNextDriver(db.activeRide);
@@ -1655,6 +2235,10 @@ async function startServer() {
 
     if (!ride || ride.id !== id) {
       res.status(404).json({ error: 'Ride not found.' });
+      return;
+    }
+    if (!isApprovedDriver(req.account!, ride.offerDriverId)) {
+      res.status(403).json({ error: 'Only the verified captain receiving this offer can accept it.' });
       return;
     }
     if (ride.state !== 'offered' || (driverId && ride.offerDriverId !== driverId)) {
@@ -1708,6 +2292,10 @@ async function startServer() {
       res.status(409).json({ error: 'No active offer to decline.' });
       return;
     }
+    if (!isApprovedDriver(req.account!, ride.offerDriverId)) {
+      res.status(403).json({ error: 'Only the verified captain receiving this offer can decline it.' });
+      return;
+    }
     const declinedDriver = db.drivers.find((d) => d.id === ride.offerDriverId);
     if (declinedDriver) {
       declinedDriver.status = 'available';
@@ -1722,6 +2310,10 @@ async function startServer() {
     const ride = db.activeRide;
     if (!ride || ride.id !== id || ride.state !== 'accepted') {
       res.status(409).json({ error: 'Captain must be en route to pickup.' });
+      return;
+    }
+    if (!isApprovedDriver(req.account!, ride.driverId)) {
+      res.status(403).json({ error: 'Only the assigned verified captain can update pickup status.' });
       return;
     }
     const driver = db.drivers.find((d) => d.id === ride.driverId);
@@ -1747,6 +2339,10 @@ async function startServer() {
       res.status(409).json({ error: 'Captain must arrive at pickup first.' });
       return;
     }
+    if (!isApprovedDriver(req.account!, ride.driverId)) {
+      res.status(403).json({ error: 'Only the assigned verified captain can start this ride.' });
+      return;
+    }
     if (String(otp ?? '').trim() !== ride.otp) {
       res.status(400).json({ error: 'Incorrect 4-digit ride verification PIN.' });
       return;
@@ -1770,6 +2366,10 @@ async function startServer() {
     const ride = db.activeRide;
     if (!ride || ride.id !== id || ride.state !== 'in_progress') {
       res.status(409).json({ error: 'Ride is not in progress.' });
+      return;
+    }
+    if (!isApprovedDriver(req.account!, ride.driverId)) {
+      res.status(403).json({ error: 'Only the assigned verified captain can complete this ride.' });
       return;
     }
 
@@ -1815,6 +2415,7 @@ async function startServer() {
     if (ride.paymentMethod === 'stripe_card') {
       if (
         stripeClient &&
+        !demoAuthEnabled &&
         ride.stripePaymentIntentId?.startsWith('pi_') &&
         !ride.stripePaymentIntentId.startsWith('pi_veloride_')
       ) {
@@ -1944,6 +2545,18 @@ async function startServer() {
       res.status(404).json({ error: 'Trip not found.' });
       return;
     }
+    if (!ownsRide(req.account!, target)) {
+      res.status(403).json({ error: 'Only a participant in this trip can leave a rating.' });
+      return;
+    }
+    if (byRole === 'driver' && !isApprovedDriver(req.account!, target.driverId)) {
+      res.status(403).json({ error: 'Only the assigned verified captain can rate this trip.' });
+      return;
+    }
+    if (byRole !== 'driver' && target.riderId !== req.account!.id) {
+      res.status(403).json({ error: 'Only the rider who booked this trip can rate it.' });
+      return;
+    }
 
     const cleanRating = Math.max(1, Math.min(5, Math.round(Number(rating) || 5)));
 
@@ -2001,12 +2614,16 @@ async function startServer() {
       res.status(404).json({ error: 'Active ride not found.' });
       return;
     }
+    if (!ownsRide(req.account!, db.activeRide)) {
+      res.status(403).json({ error: 'Only trip participants can send messages.' });
+      return;
+    }
     const cleanText = String(text ?? '').trim().slice(0, 240);
     if (!cleanText) {
       res.status(400).json({ error: 'Message cannot be empty.' });
       return;
     }
-    const role = senderRole === 'driver' ? 'driver' : 'rider';
+    const role = isApprovedDriver(req.account!, db.activeRide.driverId) ? 'driver' : 'rider';
     db.activeRide.chatMessages.push({
       id: `msg_${crypto.randomBytes(4).toString('hex')}`,
       rideId: id,
@@ -2026,12 +2643,16 @@ async function startServer() {
       res.status(404).json({ error: 'Active ride not found.' });
       return;
     }
+    if (!ownsRide(req.account!, db.activeRide)) {
+      res.status(403).json({ error: 'Only trip participants can trigger a safety alert.' });
+      return;
+    }
     db.activeRide.safetyAlertTriggered = true;
     db.activeRide.updatedAt = Date.now();
     persistAndBroadcastRide();
     res.json({
       alerted: true,
-      contactsNotified: db.emergencyContacts.length,
+      notificationsSent: false,
       ride: db.activeRide,
       snapshot: getSnapshot(req.account!),
     });
@@ -2042,6 +2663,10 @@ async function startServer() {
     const ride = db.activeRide;
     if (!ride || ride.id !== id || !['accepted', 'arrived'].includes(ride.state)) {
       res.status(409).json({ error: 'Only accepted rides before trip start can be re-matched.' });
+      return;
+    }
+    if (!isApprovedDriver(req.account!, ride.driverId)) {
+      res.status(403).json({ error: 'Only the assigned verified captain can cancel this ride.' });
       return;
     }
 
@@ -2095,6 +2720,10 @@ async function startServer() {
       res.status(404).json({ error: 'Active ride not found.' });
       return;
     }
+    if (!ownsRide(req.account!, ride)) {
+      res.status(403).json({ error: 'Only trip participants can update a safety check.' });
+      return;
+    }
 
     if (action === 'acknowledge') {
       if (ride.routeAnomaly) {
@@ -2133,8 +2762,12 @@ async function startServer() {
       res.status(404).json({ error: 'Active ride not found.' });
       return;
     }
+    if (ride.riderId !== req.account!.id) {
+      res.status(403).json({ error: 'Only the rider who booked this trip can create a tracking link.' });
+      return;
+    }
     if (!ride.shareToken || ride.shareRevoked) {
-      ride.shareToken = crypto.randomBytes(6).toString('hex');
+      ride.shareToken = crypto.randomBytes(24).toString('hex');
       ride.shareRevoked = false;
       persistAndBroadcastRide();
     }
@@ -2189,6 +2822,10 @@ async function startServer() {
     const ride = db.activeRide;
 
     if (ride && ride.id === id) {
+      if (ride.riderId !== req.account!.id) {
+        res.status(403).json({ error: 'Only the rider who booked this ride can cancel it.' });
+        return;
+      }
       clearOfferTimer();
       if (ride.offerDriverId) {
         const offered = db.drivers.find((d) => d.id === ride.offerDriverId);
@@ -2213,7 +2850,9 @@ async function startServer() {
       return;
     }
 
-    const scheduled = db.tripHistory.find((r) => r.id === id && r.state === 'scheduled');
+    const scheduled = db.tripHistory.find(
+      (r) => r.id === id && r.state === 'scheduled' && r.riderId === req.account!.id
+    );
     if (scheduled) {
       scheduled.state = 'cancelled';
       scheduled.shareRevoked = true;
@@ -2228,6 +2867,10 @@ async function startServer() {
   });
 
   app.post('/api/rides/clear-active', requireAuth, (req: AuthedRequest, res) => {
+    if (!db.activeRide || db.activeRide.riderId !== req.account!.id) {
+      res.status(403).json({ error: 'Only the rider who booked the active ride can clear it.' });
+      return;
+    }
     clearOfferTimer();
     db.activeRide = null;
     db.queuedRideOffer = null;
@@ -2245,6 +2888,10 @@ async function startServer() {
       online?: boolean;
       vehicleType?: VehicleType;
     };
+    if (!isApprovedDriver(req.account!, driverId ?? null)) {
+      res.status(403).json({ error: 'Driver profile is pending verification or does not belong to this account.' });
+      return;
+    }
     const driver = db.drivers.find((d) => d.id === driverId);
     if (!driver) {
       res.status(404).json({ error: 'Driver profile not found.' });
@@ -2271,7 +2918,12 @@ async function startServer() {
   });
 
   app.post('/api/driver/pass', requireAuth, (req: AuthedRequest, res) => {
+    if (rejectUnavailableFeature(res, 'Driver passes')) return;
     const { driverId, duration } = req.body as { driverId?: string; duration?: 'day' | 'week' };
+    if (!isApprovedDriver(req.account!, driverId ?? null)) {
+      res.status(403).json({ error: 'Only your approved driver account can manage a driver pass.' });
+      return;
+    }
     const driver = db.drivers.find((d) => d.id === driverId);
     if (!driver) {
       res.status(404).json({ error: 'Captain profile not found.' });
@@ -2299,6 +2951,10 @@ async function startServer() {
       driverId?: string;
       destination?: PlacePoint | null;
     };
+    if (!isApprovedDriver(req.account!, driverId ?? null)) {
+      res.status(403).json({ error: 'Only your approved driver account can update its destination filter.' });
+      return;
+    }
     const driver = db.drivers.find((d) => d.id === driverId);
     if (!driver) {
       res.status(404).json({ error: 'Captain profile not found.' });
@@ -2316,6 +2972,10 @@ async function startServer() {
     const { action } = req.body as { action?: 'accept' | 'decline' };
     if (!db.queuedRideOffer) {
       res.status(404).json({ error: 'No queued ride available.' });
+      return;
+    }
+    if (!isApprovedDriver(req.account!, db.queuedRideOffer.offerDriverId)) {
+      res.status(403).json({ error: 'Only the verified captain receiving this queued offer can respond.' });
       return;
     }
     if (action === 'decline') {
@@ -2339,7 +2999,12 @@ async function startServer() {
   });
 
   app.post('/api/driver/payout', requireAuth, (req: AuthedRequest, res) => {
+    if (rejectUnavailableFeature(res, 'Driver payouts')) return;
     const { driverId } = req.body as { driverId?: string };
+    if (!isApprovedDriver(req.account!, driverId ?? null)) {
+      res.status(403).json({ error: 'Only your approved driver account can request a payout.' });
+      return;
+    }
     const driver = db.drivers.find((d) => d.id === driverId);
     if (!driver) {
       res.status(404).json({ error: 'Driver not found.' });
@@ -2367,6 +3032,7 @@ async function startServer() {
 
   // --- Wallet & Cards Endpoints ---
   app.post('/api/wallet/topup', requireAuth, async (req: AuthedRequest, res) => {
+    if (rejectUnavailableFeature(res, 'Wallet top-ups')) return;
     const { amountCents, cardId } = req.body as { amountCents?: number; cardId?: string };
     const amount = Number(amountCents);
     if (!Number.isFinite(amount) || amount < 500 || amount > 50000) {
@@ -2383,7 +3049,7 @@ async function startServer() {
     }
 
     let stripeObjectId = `pi_topup_${crypto.randomBytes(5).toString('hex')}`;
-    if (stripeClient) {
+    if (stripeClient && !demoAuthEnabled) {
       try {
         const pi = await stripeClient.paymentIntents.create({
           amount: Math.round(amount),
@@ -2412,6 +3078,7 @@ async function startServer() {
   });
 
   app.post('/api/wallet/cards', requireAuth, (req: AuthedRequest, res) => {
+    if (rejectUnavailableFeature(res, 'Saved payment methods')) return;
     const { brand, last4, expMonth, expYear, holderName } = req.body as {
       brand?: 'Visa' | 'Mastercard' | 'Amex' | 'RuPay';
       last4?: string;
@@ -2534,6 +3201,7 @@ async function startServer() {
   });
 
   app.post('/api/wallet/passes/buy', requireAuth, (req: AuthedRequest, res) => {
+    if (rejectUnavailableFeature(res, 'Commute passes')) return;
     const { planId, paymentMethod } = req.body as {
       planId?: string;
       paymentMethod?: 'wallet' | 'stripe_card';
@@ -2601,6 +3269,10 @@ async function startServer() {
 
   // --- Stripe Webhook Endpoint (Production Ready) ---
   app.post('/api/webhooks/stripe', express.raw({ type: 'application/json' }), (req, res) => {
+    if (isProduction && (!stripeClient || !stripeWebhookSecret)) {
+      res.status(503).json({ error: 'Payment webhooks are not configured.' });
+      return;
+    }
     let eventId = '';
     let eventType = '';
 
@@ -2639,6 +3311,10 @@ async function startServer() {
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', (ws) => {
+    if (!demoAuthEnabled) {
+      ws.close(1013, 'Realtime is available only in explicitly enabled local demo mode');
+      return;
+    }
     clients.add(ws);
     ws.send(JSON.stringify({ type: 'state:init', payload: getSnapshot(null) }));
 

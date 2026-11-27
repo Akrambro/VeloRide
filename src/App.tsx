@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { APIProvider } from '@vis.gl/react-google-maps';
-import { Car, Clock, Compass, User, Wallet } from 'lucide-react';
+import { Car, ClipboardCheck, Clock, Compass, User, Wallet } from 'lucide-react';
 import { AccountView } from './components/AccountView';
 import { DriveView } from './components/DriveView';
 import { LiveTrackView } from './components/LiveTrackView';
+import { OperationsView } from './components/OperationsView';
 import { RideView } from './components/RideView';
 import { TripsView } from './components/TripsView';
 import { WalletView } from './components/WalletView';
 import { useRideSocket } from './hooks/useRideSocket';
 import type { PlacePoint } from './types/mobility';
 
-type AppTab = 'ride' | 'drive' | 'trips' | 'wallet' | 'account';
+type AppTab = 'ride' | 'drive' | 'trips' | 'wallet' | 'account' | 'ops';
 
 const NAV_ITEMS: Array<{ id: AppTab; label: string }> = [
   { id: 'ride', label: 'Ride' },
@@ -22,14 +22,11 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string }> = [
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('ride');
-  const [mapsApiKey, setMapsApiKey] = useState<string>(
-    import.meta.env.VITE_GOOGLE_MAPS_API_KEY || ''
-  );
-  const [stripeConfigured, setStripeConfigured] = useState<boolean>(false);
-  const [configLoaded, setConfigLoaded] = useState<boolean>(
-    Boolean(import.meta.env.VITE_GOOGLE_MAPS_API_KEY)
-  );
-  const [quotaExceeded, setQuotaExceeded] = useState<boolean>(false);
+  const [paymentMode, setPaymentMode] = useState<'demo' | 'disabled'>('disabled');
+  const [driverApplicationsEnabled, setDriverApplicationsEnabled] = useState(false);
+  const [demoAuthEnabled, setDemoAuthEnabled] = useState(false);
+  const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [rebookRoute, setRebookRoute] = useState<{
     pickup: PlacePoint;
     dropoff: PlacePoint;
@@ -57,15 +54,23 @@ export default function App() {
     surgeMultiplier,
     apiFetch,
     applySnapshot,
-    bootstrapSession,
     setAuthenticatedSession,
   } = useRideSocket();
+  const visibleNavItems =
+    user?.role === 'ops'
+      ? [
+          { id: 'ops' as const, label: 'Operations' },
+          { id: 'account' as const, label: 'Account' },
+        ]
+      : NAV_ITEMS;
 
   useEffect(() => {
-    const onQuota = () => setQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
-  }, []);
+    if (user?.role === 'ops' && activeTab !== 'ops' && activeTab !== 'account') {
+      setActiveTab('ops');
+    } else if (user?.role !== 'ops' && activeTab === 'ops') {
+      setActiveTab('ride');
+    }
+  }, [activeTab, user?.role]);
 
   useEffect(() => {
     let active = true;
@@ -75,13 +80,22 @@ export default function App() {
 
     fetch('/api/config')
       .then((res) => res.json())
-      .then((data: { mapsApiKey?: string; stripeConfigured?: boolean }) => {
-        if (!active) return;
-        if (data.mapsApiKey) setMapsApiKey(data.mapsApiKey);
-        if (typeof data.stripeConfigured === 'boolean') {
-          setStripeConfigured(data.stripeConfigured);
+      .then(
+        (data: {
+          paymentMode?: 'demo' | 'disabled';
+          driverApplicationsEnabled?: boolean;
+          demoAuthEnabled?: boolean;
+          registrationEnabled?: boolean;
+        }) => {
+          if (!active) return;
+          if (data.paymentMode === 'demo' || data.paymentMode === 'disabled') {
+            setPaymentMode(data.paymentMode);
+          }
+          setDriverApplicationsEnabled(data.driverApplicationsEnabled === true);
+          setDemoAuthEnabled(data.demoAuthEnabled === true);
+          setRegistrationEnabled(data.registrationEnabled === true);
         }
-      })
+      )
       .catch(() => {
         // Fallback to Vite env if server config unavailable
       })
@@ -94,10 +108,6 @@ export default function App() {
       active = false;
       clearTimeout(safetyTimer);
     };
-  }, []);
-
-  const handleQuotaExceeded = useCallback(() => {
-    setQuotaExceeded(true);
   }, []);
 
   const handleOpenWallet = useCallback(() => {
@@ -126,34 +136,18 @@ export default function App() {
     if (tab === 'drive') return <Compass className={cls} />;
     if (tab === 'trips') return <Clock className={cls} />;
     if (tab === 'wallet') return <Wallet className={cls} />;
+    if (tab === 'ops') return <ClipboardCheck className={cls} />;
     return <User className={cls} />;
   };
 
   const shell = (
     <div className="min-h-screen w-full overflow-x-clip bg-slate-50 text-slate-900">
-      {quotaExceeded && (
-        <div className="sticky top-0 z-50 border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs text-amber-900 shadow-sm md:text-sm print:hidden">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-semibold text-amber-950 underline hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-
       {/* Strict 3-Zone Top Navigation Bar (Desktop/Tablet) + Clean Mobile Header */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white print:hidden">
         <div className="mx-auto flex w-full max-w-[1600px] items-center justify-between gap-4 px-4 py-3 sm:px-6 md:gap-8 lg:px-8">
           <button
             type="button"
-            onClick={() => setActiveTab('ride')}
+            onClick={() => setActiveTab(user?.role === 'ops' ? 'ops' : 'ride')}
             className="shrink-0 whitespace-nowrap font-display text-lg font-bold tracking-tight text-slate-900"
           >
             VeloRide
@@ -163,7 +157,7 @@ export default function App() {
             aria-label="Primary navigation"
             className="hidden md:flex items-center gap-6 lg:gap-8 text-sm font-medium"
           >
-            {NAV_ITEMS.map((nav) => {
+            {visibleNavItems.map((nav) => {
               const active = activeTab === nav.id;
               return (
                 <button
@@ -186,10 +180,10 @@ export default function App() {
             {activeTab === 'account' ? (
               <button
                 type="button"
-                onClick={() => setActiveTab('ride')}
+                onClick={() => setActiveTab(user?.role === 'ops' ? 'ops' : 'ride')}
                 className="shrink-0 whitespace-nowrap rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-700 sm:px-4"
               >
-                Book a Ride
+                {user?.role === 'ops' ? 'Operations' : 'Book a Ride'}
               </button>
             ) : (
               <button
@@ -198,7 +192,9 @@ export default function App() {
                 className="shrink-0 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 sm:px-4"
               >
                 {user
-                  ? `${user.name.split(' ')[0]} · ${user.role === 'driver' ? 'Captain' : 'Rider'}`
+                  ? `${user.name.split(' ')[0]} · ${
+                      user.role === 'driver' ? 'Captain' : user.role === 'ops' ? 'Operations' : 'Rider'
+                    }`
                   : 'Sign In'}
               </button>
             )}
@@ -209,7 +205,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-[1600px] px-4 py-4 pb-24 sm:px-6 sm:py-6 md:pb-8 lg:px-8">
         {activeTab === 'ride' && (
           <RideView
-            mapsApiKey={mapsApiKey}
+            paymentMode={paymentMode}
             drivers={drivers}
             activeRide={activeRide}
             riderWalletCents={riderWalletCents}
@@ -222,7 +218,6 @@ export default function App() {
             initialRoute={rebookRoute}
             apiFetch={apiFetch}
             applySnapshot={applySnapshot}
-            onQuotaExceeded={handleQuotaExceeded}
             onOpenWallet={handleOpenWallet}
             onOpenTrips={handleOpenTrips}
           />
@@ -230,7 +225,6 @@ export default function App() {
 
         {activeTab === 'drive' && (
           <DriveView
-            mapsApiKey={mapsApiKey}
             user={user}
             drivers={drivers}
             activeRide={activeRide}
@@ -259,7 +253,7 @@ export default function App() {
             savedCards={savedCards}
             commutePasses={commutePasses}
             ledger={ledger}
-            stripeConfigured={stripeConfigured}
+            paymentMode={paymentMode}
             apiFetch={apiFetch}
             applySnapshot={applySnapshot}
           />
@@ -268,24 +262,31 @@ export default function App() {
         {activeTab === 'account' && (
           <AccountView
             user={user}
+            driverApplicationsEnabled={driverApplicationsEnabled}
+            demoAuthEnabled={demoAuthEnabled}
+            registrationEnabled={registrationEnabled}
             drivers={drivers}
             favoriteDriverIds={favoriteDriverIds}
             savedPlaces={savedPlaces}
             emergencyContacts={emergencyContacts}
             apiFetch={apiFetch}
             applySnapshot={applySnapshot}
-            bootstrapSession={bootstrapSession}
             setAuthenticatedSession={setAuthenticatedSession}
           />
+        )}
+
+        {activeTab === 'ops' && user?.role === 'ops' && (
+          <OperationsView apiFetch={apiFetch} />
         )}
       </main>
 
       {/* Mobile Thumb Navigation Bar (< 768px) */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white/95 backdrop-blur-sm md:hidden print:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid border-t border-slate-200 bg-white/95 backdrop-blur-sm md:hidden print:hidden"
+        style={{ gridTemplateColumns: `repeat(${visibleNavItems.length}, minmax(0, 1fr))` }}
       >
-        {NAV_ITEMS.map((nav) => {
+        {visibleNavItems.map((nav) => {
           const active = activeTab === nav.id;
           return (
             <button
@@ -319,22 +320,5 @@ export default function App() {
     );
   }
 
-  const activeView = trackToken ? (
-    <LiveTrackView token={trackToken} mapsApiKey={mapsApiKey} />
-  ) : (
-    shell
-  );
-
-  return mapsApiKey ? (
-    <APIProvider
-      apiKey={mapsApiKey}
-      libraries={['places', 'routes', 'marker']}
-      language="en"
-      region="IN"
-    >
-      {activeView}
-    </APIProvider>
-  ) : (
-    activeView
-  );
+  return trackToken ? <LiveTrackView token={trackToken} /> : shell;
 }

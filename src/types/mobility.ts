@@ -65,6 +65,7 @@ export interface DriverEntity {
   id: string;
   name: string;
   phone: string;
+  verificationStatus?: 'pending_review' | 'approved' | 'rejected';
   vehicleType: VehicleType;
   vehicleModel: string;
   plateNumber: string;
@@ -302,7 +303,7 @@ export interface UserProfile {
   name: string;
   email: string;
   phone: string;
-  role: 'rider' | 'driver';
+  role: 'rider' | 'driver' | 'ops';
   activeDriverId: string | null;
   rating: number;
 }

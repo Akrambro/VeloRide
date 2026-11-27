@@ -32,6 +32,23 @@ export interface PersistedDatabase {
   ledger: LedgerEntry[];
 }
 
+function createEmptyDatabase(): PersistedDatabase {
+  return {
+    accounts: [],
+    drivers: [],
+    activeRide: null,
+    queuedRideOffer: null,
+    tripHistory: [],
+    riderWalletCents: 0,
+    savedCards: [],
+    savedPlaces: [],
+    emergencyContacts: [],
+    commutePasses: [],
+    favoriteDriverIds: [],
+    ledger: [],
+  };
+}
+
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DB_PATH = path.join(DATA_DIR, 'veloride-db.json');
 
@@ -62,8 +79,8 @@ export function createSeedDatabase(): PersistedDatabase {
       vehicleModel: 'TVS Raider 125',
       plateNumber: 'KA-01-HT-4821',
       rating: 4.92,
-      lat: 12.9408,
-      lng: 77.6212,
+      lat: 28.6315,
+      lng: 77.2167,
       heading: 42,
       status: 'available',
       earningsCents: 2480,
@@ -84,8 +101,8 @@ export function createSeedDatabase(): PersistedDatabase {
       vehicleModel: 'Honda Activa 6G',
       plateNumber: 'KA-03-EM-9104',
       rating: 4.86,
-      lat: 12.9522,
-      lng: 77.6345,
+      lat: 28.5708,
+      lng: 77.3261,
       heading: 210,
       status: 'available',
       earningsCents: 1890,
@@ -106,8 +123,8 @@ export function createSeedDatabase(): PersistedDatabase {
       vehicleModel: 'Bajaj RE Compact',
       plateNumber: 'KA-05-AB-3319',
       rating: 4.89,
-      lat: 12.9445,
-      lng: 77.6295,
+      lat: 28.495,
+      lng: 77.089,
       heading: 125,
       status: 'available',
       earningsCents: 3150,
@@ -128,8 +145,8 @@ export function createSeedDatabase(): PersistedDatabase {
       vehicleModel: 'Piaggio Ape City',
       plateNumber: 'KA-01-AD-7742',
       rating: 4.78,
-      lat: 12.9665,
-      lng: 77.6185,
+      lat: 28.3961,
+      lng: 77.3093,
       heading: 300,
       status: 'available',
       earningsCents: 2400,
@@ -150,8 +167,8 @@ export function createSeedDatabase(): PersistedDatabase {
       vehicleModel: 'Maruti Dzire AC',
       plateNumber: 'KA-04-MN-5508',
       rating: 4.95,
-      lat: 12.9478,
-      lng: 77.6145,
+      lat: 28.6129,
+      lng: 77.2295,
       heading: 75,
       status: 'available',
       earningsCents: 5120,
@@ -172,8 +189,8 @@ export function createSeedDatabase(): PersistedDatabase {
       vehicleModel: 'Hyundai Aura Sedan',
       plateNumber: 'KA-51-Z-8820',
       rating: 4.84,
-      lat: 12.9688,
-      lng: 77.6382,
+      lat: 28.4942,
+      lng: 77.1001,
       heading: 185,
       status: 'available',
       earningsCents: 3980,
@@ -337,7 +354,7 @@ export function createSeedDatabase(): PersistedDatabase {
         passwordSalt: driverCreds.salt,
       },
     ],
-    drivers: initialDrivers,
+    drivers: initialDrivers.map((driver) => ({ ...driver, verificationStatus: 'approved' })),
     activeRide: null,
     queuedRideOffer: null,
     tripHistory: seedTrips,
@@ -370,23 +387,23 @@ export function createSeedDatabase(): PersistedDatabase {
       {
         id: 'place_home',
         tag: 'Home',
-        label: 'Koramangala 4th Block',
-        lat: 12.9352,
-        lng: 77.6245,
+        label: 'Connaught Place, Delhi',
+        lat: 28.6315,
+        lng: 77.2167,
       },
       {
         id: 'place_work',
         tag: 'Work',
-        label: 'Indiranagar 100ft Rd',
-        lat: 12.9784,
-        lng: 77.6408,
+        label: 'Noida Sector 18 Metro',
+        lat: 28.5708,
+        lng: 77.3261,
       },
       {
         id: 'place_fav_1',
         tag: 'Favorite',
-        label: 'MG Road Metro Station',
-        lat: 12.9756,
-        lng: 77.6066,
+        label: 'Cyber City, Gurugram',
+        lat: 28.495,
+        lng: 77.089,
       },
     ],
     emergencyContacts: [
@@ -438,6 +455,10 @@ export function createSeedDatabase(): PersistedDatabase {
 }
 
 export function loadDatabase(): PersistedDatabase {
+  if (process.env.NODE_ENV === 'production') {
+    return createEmptyDatabase();
+  }
+
   try {
     if (fs.existsSync(DB_PATH)) {
       const raw = fs.readFileSync(DB_PATH, 'utf8');
@@ -454,6 +475,7 @@ export function loadDatabase(): PersistedDatabase {
             : seed.favoriteDriverIds,
           drivers: parsed.drivers.map((d) => ({
             ...d,
+            verificationStatus: d.verificationStatus ?? 'approved',
             dualHelmetVerified: d.dualHelmetVerified ?? d.vehicleType === 'bike',
             womenFriendly: d.womenFriendly ?? false,
             dashcamEquipped: d.dashcamEquipped ?? d.vehicleType === 'cab',

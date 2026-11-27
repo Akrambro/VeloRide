@@ -5,7 +5,6 @@ import { DispatchMap } from './DispatchMap';
 
 interface LiveTrackViewProps {
   token: string;
-  mapsApiKey: string;
 }
 
 interface TrackPayload {
@@ -29,7 +28,7 @@ interface TrackPayload {
   driverLocation?: { lat: number; lng: number; heading: number } | null;
 }
 
-export function LiveTrackView({ token, mapsApiKey }: LiveTrackViewProps) {
+export function LiveTrackView({ token }: LiveTrackViewProps) {
   const [data, setData] = useState<TrackPayload | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -184,7 +183,7 @@ export function LiveTrackView({ token, mapsApiKey }: LiveTrackViewProps) {
           <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
             <div className="min-w-0 lg:col-span-7">
               <DispatchMap
-                mapsApiKey={mapsApiKey}
+
                 drivers={syntheticDrivers}
                 pickup={data.ride.pickup}
                 stops={[]}

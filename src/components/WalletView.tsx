@@ -8,7 +8,7 @@ interface WalletViewProps {
   savedCards: SavedCard[];
   commutePasses: CommutePass[];
   ledger: LedgerEntry[];
-  stripeConfigured: boolean;
+  paymentMode: 'demo' | 'disabled';
   apiFetch: <T = unknown>(url: string, options?: RequestInit) => Promise<T>;
   applySnapshot: (snap: Partial<AppSnapshot>) => void;
 }
@@ -22,7 +22,7 @@ export const WalletView = memo(function WalletView({
   savedCards,
   commutePasses,
   ledger,
-  stripeConfigured,
+  paymentMode,
   apiFetch,
   applySnapshot,
 }: WalletViewProps) {
@@ -184,11 +184,10 @@ export const WalletView = memo(function WalletView({
             Manage VeloWallet funds, saved cards, promo offers, and trip charges
           </p>
         </div>
-        <div className="text-xs text-slate-500">
-          Stripe Gateway ·{' '}
-          <span className="font-semibold text-slate-800">
-            {stripeConfigured ? 'Live API Connected' : 'Sandbox Pre-Auth Active'}
-          </span>
+        <div className="text-xs font-semibold text-slate-800">
+          {paymentMode === 'demo'
+            ? 'Demo only · No real payments'
+            : 'Payments disabled · Provider integration required'}
         </div>
       </div>
 
@@ -229,7 +228,7 @@ export const WalletView = memo(function WalletView({
                   <button
                     key={amt}
                     type="button"
-                    disabled={topupBusy}
+                    disabled={paymentMode === 'disabled' || topupBusy}
                     onClick={() => handleTopup(amt)}
                     className="min-h-[40px] rounded-lg bg-white/10 font-mono text-xs font-semibold text-white transition-colors hover:bg-white/20 disabled:opacity-50 tabular-nums"
                   >
@@ -248,7 +247,7 @@ export const WalletView = memo(function WalletView({
                 />
                 <button
                   type="button"
-                  disabled={topupBusy}
+                  disabled={paymentMode === 'disabled' || topupBusy}
                   onClick={() => handleTopup(Math.round(Number(customTopup) * 100))}
                   className="min-h-[38px] flex-1 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                 >
@@ -263,6 +262,7 @@ export const WalletView = memo(function WalletView({
               <h2 className="text-sm font-bold text-slate-900">Saved Cards</h2>
               <button
                 type="button"
+                disabled={paymentMode === 'disabled'}
                 onClick={() => setAddingCard((v) => !v)}
                 className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:underline"
               >
@@ -342,7 +342,7 @@ export const WalletView = memo(function WalletView({
                 </div>
                 <button
                   type="submit"
-                  disabled={cardBusy}
+                  disabled={paymentMode === 'disabled' || cardBusy}
                   className="min-h-[38px] w-full rounded-lg bg-slate-900 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
                 >
                   {cardBusy ? 'Saving...' : 'Save Tokenized Card'}
@@ -379,6 +379,7 @@ export const WalletView = memo(function WalletView({
                     {!card.isDefault && (
                       <button
                         type="button"
+                        disabled={paymentMode === 'disabled'}
                         onClick={() => handleSetDefault(card.id)}
                         className="text-[11px] font-semibold text-blue-600 hover:underline"
                       >
@@ -387,6 +388,7 @@ export const WalletView = memo(function WalletView({
                     )}
                     <button
                       type="button"
+                      disabled={paymentMode === 'disabled'}
                       aria-label="Remove card"
                       onClick={() => handleRemoveCard(card.id)}
                       className="p-1.5 text-slate-400 hover:text-red-600"
@@ -448,7 +450,7 @@ export const WalletView = memo(function WalletView({
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      disabled={passBusy === plan.planId}
+                      disabled={paymentMode === 'disabled' || passBusy === plan.planId}
                       onClick={() => handleBuyPass(plan.planId, 'wallet')}
                       className="rounded-md border border-slate-300 bg-white py-1.5 font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
                     >
@@ -456,7 +458,7 @@ export const WalletView = memo(function WalletView({
                     </button>
                     <button
                       type="button"
-                      disabled={passBusy === plan.planId}
+                      disabled={paymentMode === 'disabled' || passBusy === plan.planId}
                       onClick={() => handleBuyPass(plan.planId, 'stripe_card')}
                       className="rounded-md bg-slate-900 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
                     >
